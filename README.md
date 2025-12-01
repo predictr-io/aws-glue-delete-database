@@ -5,7 +5,8 @@ GitHub Action to delete AWS Glue Data Catalog databases with optional cascade de
 ## Features
 
 - Delete Glue databases
-- Optional cascade delete (removes all tables first)
+- **Safety check**: Fails if database contains tables (unless cascade=true)
+- Optional cascade delete (allows deletion of databases with tables)
 - Automatic verification that database is deleted
 - Gracefully handles non-existent databases
 - Support for cross-account catalog access
@@ -22,14 +23,14 @@ GitHub Action to delete AWS Glue Data Catalog databases with optional cascade de
     database-name: 'my_database'
 ```
 
-### With Cascade Delete
+### With Cascade Delete (Database Contains Tables)
 
 ```yaml
-- name: Delete database and all tables
+- name: Delete database that contains tables
   uses: predictr-io/aws-glue-delete-database@v0
   with:
     database-name: 'my_database'
-    cascade: true
+    cascade: true  # Required if database has tables
 ```
 
 ### Cross-Account Database
@@ -71,21 +72,24 @@ This action requires AWS credentials to be configured. Use the official AWS conf
 | Output | Description |
 |--------|-------------|
 | `database-name` | Name of the deleted database |
-| `tables-deleted` | Number of tables deleted (when cascade=true) |
+| `had-tables` | "true" if database contained tables, "false" if empty |
 
 ## Cascade Delete Behavior
 
-When `cascade: true`:
-1. Action fetches all tables in the database (handles pagination)
-2. Deletes each table individually
-3. Logs progress for each table deletion
-4. Then deletes the empty database
-5. Verifies database is deleted
+### When `cascade: false` (default - SAFE MODE):
+1. Action checks if database contains any tables
+2. **If tables exist, the action FAILS** with a clear error message
+3. This prevents accidental data loss
+4. Use this for databases you know are empty
 
-When `cascade: false` (default):
-- Attempts to delete the database directly
-- **Will fail if database contains tables** (AWS Glue requirement)
-- Use this only for databases you know are empty
+### When `cascade: true`:
+1. Action checks if database contains any tables
+2. If tables exist, logs a warning and proceeds with deletion
+3. Deletes the database (AWS Glue cleans up tables asynchronously)
+4. **Note:** AWS handles table deletion in the background - tables are not immediately deleted but will be removed "in a timely manner"
+
+### Important AWS Behavior
+AWS Glue's `DeleteDatabase` API always succeeds, even if tables exist. AWS then asynchronously deletes orphaned tables "at the discretion of the service." This action adds a safety check to prevent accidental deletion unless you explicitly set `cascade: true`.
 
 ## Examples
 
@@ -123,7 +127,7 @@ jobs:
       - name: Report deletion
         run: |
           echo "Database: ${{ steps.delete-db.outputs.database-name }}"
-          echo "Tables deleted: ${{ steps.delete-db.outputs.tables-deleted }}"
+          echo "Had tables: ${{ steps.delete-db.outputs.had-tables }}"
 ```
 
 ### Cleanup Test Environments
@@ -136,14 +140,14 @@ jobs:
     cascade: true
 ```
 
-### Safe Delete (Empty Database Only)
+### Safe Delete (Fails if Tables Exist)
 
 ```yaml
-- name: Delete empty database
+- name: Delete empty database (fails if tables exist)
   uses: predictr-io/aws-glue-delete-database@v0
   with:
     database-name: 'empty_database'
-    cascade: false
+    # cascade: false is the default - provides safety check
 ```
 
 ### Conditional Cleanup on PR Close
@@ -178,27 +182,7 @@ jobs:
 
 The AWS credentials used by this action need the following IAM permissions:
 
-### Basic Delete (cascade=false)
-```json
-{
-  "Version": "2012-10-17",
-  "Statement": [
-    {
-      "Effect": "Allow",
-      "Action": [
-        "glue:DeleteDatabase",
-        "glue:GetDatabase"
-      ],
-      "Resource": [
-        "arn:aws:glue:*:*:catalog",
-        "arn:aws:glue:*:*:database/*"
-      ]
-    }
-  ]
-}
-```
-
-### Cascade Delete (cascade=true)
+### Required Permissions (all modes)
 ```json
 {
   "Version": "2012-10-17",
@@ -208,8 +192,7 @@ The AWS credentials used by this action need the following IAM permissions:
       "Action": [
         "glue:DeleteDatabase",
         "glue:GetDatabase",
-        "glue:GetTables",
-        "glue:DeleteTable"
+        "glue:GetTables"
       ],
       "Resource": [
         "arn:aws:glue:*:*:catalog",
@@ -221,6 +204,8 @@ The AWS credentials used by this action need the following IAM permissions:
 }
 ```
 
+**Note:** `glue:GetTables` is required to check if the database contains tables for the safety check.
+
 ## Error Handling
 
 ### Non-existent Database
@@ -230,10 +215,13 @@ If the database doesn't exist, the action will:
 - Set outputs with 0 tables deleted
 
 ### Database Contains Tables (cascade=false)
-If the database contains tables and `cascade: false`:
-- Action will fail with AWS error
-- Error message will indicate database is not empty
-- Use `cascade: true` to delete tables first
+If the database contains tables and `cascade: false` (default):
+- Action will fail with a clear error message:
+  ```
+  Database X contains tables. Set cascade: true to allow deletion,
+  or manually delete tables first. This safety check prevents accidental data loss.
+  ```
+- Set `cascade: true` to allow deletion of databases with tables
 
 ### Permission Errors
 If credentials lack necessary permissions:

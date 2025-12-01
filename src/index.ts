@@ -1,58 +1,5 @@
 import * as core from '@actions/core';
-import { GlueClient, DeleteDatabaseCommand, GetDatabaseCommand, GetTablesCommand, DeleteTableCommand } from '@aws-sdk/client-glue';
-
-/**
- * Delete all tables in a database
- * @param glueClient - Glue client instance
- * @param databaseName - Name of the database
- * @param catalogId - Optional catalog ID
- * @returns Number of tables deleted
- */
-async function deleteAllTables(
-  glueClient: GlueClient,
-  databaseName: string,
-  catalogId?: string
-): Promise<number> {
-  core.info(`Fetching tables in database ${databaseName}...`);
-
-  let tablesDeleted = 0;
-  let nextToken: string | undefined;
-
-  do {
-    const getTablesResponse = await glueClient.send(new GetTablesCommand({
-      CatalogId: catalogId,
-      DatabaseName: databaseName,
-      NextToken: nextToken,
-    }));
-
-    const tables = getTablesResponse.TableList || [];
-
-    if (tables.length === 0) {
-      core.info('No tables found in database');
-      break;
-    }
-
-    core.info(`Found ${tables.length} table(s) to delete`);
-
-    for (const table of tables) {
-      if (table.Name) {
-        core.info(`Deleting table: ${table.Name}`);
-        await glueClient.send(new DeleteTableCommand({
-          CatalogId: catalogId,
-          DatabaseName: databaseName,
-          Name: table.Name,
-        }));
-        tablesDeleted++;
-        core.info(`✓ Table ${table.Name} deleted`);
-      }
-    }
-
-    nextToken = getTablesResponse.NextToken;
-  } while (nextToken);
-
-  core.info(`Total tables deleted: ${tablesDeleted}`);
-  return tablesDeleted;
-}
+import { GlueClient, DeleteDatabaseCommand, GetDatabaseCommand, GetTablesCommand } from '@aws-sdk/client-glue';
 
 /**
  * Wait for database to be deleted by polling GetDatabase
@@ -129,22 +76,39 @@ async function run(): Promise<void> {
       if (error.name === 'EntityNotFoundException') {
         core.warning(`Database ${databaseName} does not exist - nothing to delete`);
         core.setOutput('database-name', databaseName);
-        core.setOutput('tables-deleted', '0');
+        core.setOutput('had-tables', 'false');
         return;
       } else {
         throw error;
       }
     }
 
-    let tablesDeleted = 0;
+    // Check if database contains tables
+    core.info('Checking for tables in database...');
+    const getTablesResponse = await glueClient.send(new GetTablesCommand({
+      CatalogId: catalogId,
+      DatabaseName: databaseName,
+      MaxResults: 1, // We only need to know if tables exist
+    }));
 
-    // Delete tables if cascade is enabled
-    if (cascade) {
-      core.info('Cascade delete enabled - deleting all tables first');
-      tablesDeleted = await deleteAllTables(glueClient, databaseName, catalogId);
+    const tableCount = getTablesResponse.TableList?.length ?? 0;
+    const hasTable = tableCount > 0;
+
+    if (hasTable && !cascade) {
+      throw new Error(
+        `Database ${databaseName} contains tables. ` +
+        `Set cascade: true to allow deletion, or manually delete tables first. ` +
+        `This safety check prevents accidental data loss.`
+      );
     }
 
-    // Delete the database
+    if (hasTable) {
+      core.info(`Database contains tables - cascade delete enabled, AWS will clean up tables asynchronously`);
+    } else {
+      core.info('Database is empty (no tables)');
+    }
+
+    // Delete the database (AWS will clean up tables asynchronously if cascade=true)
     core.info('Deleting database...');
     await glueClient.send(new DeleteDatabaseCommand({
       CatalogId: catalogId,
@@ -157,9 +121,12 @@ async function run(): Promise<void> {
 
     // Set outputs
     core.setOutput('database-name', databaseName);
-    core.setOutput('tables-deleted', tablesDeleted.toString());
+    core.setOutput('had-tables', hasTable.toString());
 
-    core.info(`✓ Action completed successfully - database ${databaseName} deleted (${tablesDeleted} table(s) removed)`);
+    const statusMsg = hasTable
+      ? `database ${databaseName} deleted (tables will be cleaned up by AWS asynchronously)`
+      : `database ${databaseName} deleted (was empty)`;
+    core.info(`✓ Action completed successfully - ${statusMsg}`);
   } catch (error) {
     // Provide comprehensive error information
     core.error('Action failed with error:');

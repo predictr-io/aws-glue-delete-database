@@ -26,8 +26,8 @@ outputs:
   database-name:
     description: 'Name of the deleted database'
 
-  tables-deleted:
-    description: 'Number of tables deleted (when cascade=true)'
+  had-tables:
+    description: 'True if database contained tables, false if empty'
 
 runs:
   using: 'node24'
